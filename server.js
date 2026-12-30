@@ -6,17 +6,26 @@ const fs = require('fs');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-const YT_COOKIES_PATH = '/etc/secrets/cookies.txt';
-const IG_COOKIES_PATH = '/etc/secrets/ig_cookies.txt';
+const YT_COOKIES_SRC = '/etc/secrets/cookies.txt';
+const IG_COOKIES_SRC = '/etc/secrets/ig_cookies.txt';
+
+const YT_COOKIES_TMP = '/tmp/cookies.txt';
+const IG_COOKIES_TMP = '/tmp/ig_cookies.txt';
 
 function getCookieArgs(platform) {
-  if (platform === 'instagram' && fs.existsSync(IG_COOKIES_PATH)) {
-    return ['--cookies', IG_COOKIES_PATH];
+  const src = platform === 'instagram' ? IG_COOKIES_SRC : YT_COOKIES_SRC;
+  const dest = platform === 'instagram' ? IG_COOKIES_TMP : YT_COOKIES_TMP;
+
+  if (!fs.existsSync(src)) return [];
+  try {
+    if (!fs.existsSync(dest)) {
+      fs.copyFileSync(src, dest);
+    }
+    return ['--cookies', dest];
+  } catch (err) {
+    console.error(`Failed to copy ${platform} cookies to /tmp:`, err.message);
+    return [];
   }
-  if (platform === 'youtube' && fs.existsSync(YT_COOKIES_PATH)) {
-    return ['--cookies', YT_COOKIES_PATH];
-  }
-  return [];
 }
 
 // السماح لموقعك على Vercel بالوصول للسيرفر
@@ -41,8 +50,8 @@ app.get('/health', (req, res) => {
     ok: true,
     status: 'alive',
     cookies: {
-      youtube: fs.existsSync(YT_COOKIES_PATH),
-      instagram: fs.existsSync(IG_COOKIES_PATH)
+      youtube: fs.existsSync(YT_COOKIES_SRC),
+      instagram: fs.existsSync(IG_COOKIES_SRC)
     },
     time: new Date().toISOString()
   });
@@ -263,7 +272,6 @@ app.post('/api/instagram/info', (req, res) => {
       const data = JSON.parse(stdout);
       const isReel = /\/reel(s)?\//i.test(url);
 
-      // إذا كان البوست عبارة عن أكثر من فيديو/صورة (Carousel)
       const entries = Array.isArray(data.entries) && data.entries.length ? data.entries : [data];
       const primary = entries[0] || data;
 
