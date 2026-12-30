@@ -1,27 +1,55 @@
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
+const fs = require('fs');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+const YT_COOKIES_PATH = '/etc/secrets/cookies.txt';
+const IG_COOKIES_PATH = '/etc/secrets/ig_cookies.txt';
+
+function getCookieArgs(platform) {
+  if (platform === 'instagram' && fs.existsSync(IG_COOKIES_PATH)) {
+    return ['--cookies', IG_COOKIES_PATH];
+  }
+  if (platform === 'youtube' && fs.existsSync(YT_COOKIES_PATH)) {
+    return ['--cookies', YT_COOKIES_PATH];
+  }
+  return [];
+}
+
 // السماح لموقعك على Vercel بالوصول للسيرفر
-const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+
 app.use(cors({
   origin: (origin, cb) => {
-    if (!origin || !allowedOrigins.length || allowedOrigins.includes(origin)) return cb(null, true);
+    if (!origin || !allowedOrigins.length || allowedOrigins.includes(origin)) {
+      return cb(null, true);
+    }
     cb(new Error('Not allowed by CORS'));
   }
 }));
 app.use(express.json());
 
-// مسار فحص الحالة (عشان UptimeRobot يخليه صاحي)
+// مسار فحص الحالة (لـ UptimeRobot + التأكد من قراءة الكوكيز)
 app.get('/health', (req, res) => {
-  res.json({ ok: true, status: 'alive', time: new Date().toISOString() });
+  res.json({
+    ok: true,
+    status: 'alive',
+    cookies: {
+      youtube: fs.existsSync(YT_COOKIES_PATH),
+      instagram: fs.existsSync(IG_COOKIES_PATH)
+    },
+    time: new Date().toISOString()
+  });
 });
 
 app.get('/', (req, res) => {
-  res.send('Veloqra YouTube API is running');
+  res.send('Veloqra Media API (YouTube & Instagram) is running');
 });
 
 function isValidYouTubeUrl(url) {
@@ -34,7 +62,20 @@ function isValidYouTubeUrl(url) {
   }
 }
 
-// جلب البيانات + الصور المصغرة + الإحصائيات + تقدير الأرباح
+function isValidInstagramUrl(url) {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.replace(/^www\./, '').replace(/^m\./, '');
+    return ['instagram.com', 'instagr.am'].includes(host);
+  } catch {
+    return false;
+  }
+}
+
+// =========================================================
+// 1. YouTube Endpoints
+// =========================================================
+
 app.post('/api/youtube/info', (req, res) => {
   const { url } = req.body || {};
   if (!url || !isValidYouTubeUrl(url)) {
@@ -42,6 +83,7 @@ app.post('/api/youtube/info', (req, res) => {
   }
 
   const proc = spawn('yt-dlp', [
+    ...getCookieArgs('youtube'),
     '--dump-single-json',
     '--no-warnings',
     '--no-playlist',
@@ -58,14 +100,14 @@ app.post('/api/youtube/info', (req, res) => {
   proc.stderr.on('data', chunk => { stderr += chunk.toString(); });
 
   proc.on('error', (err) => {
-    console.error('yt-dlp spawn error:', err);
+    console.error('yt-dlp youtube spawn error:', err);
     res.status(500).json({ error: 'yt-dlp not available on server', details: err.message });
   });
 
   proc.on('close', code => {
     if (code !== 0) {
       const cleanErr = stderr.trim().split('\n').slice(-2).join(' | ');
-      console.error('yt-dlp failed:', cleanErr);
+      console.error('yt-dlp youtube failed:', cleanErr);
       return res.status(400).json({
         error: 'Failed to fetch video info',
         details: cleanErr || `Exit code ${code}`
@@ -80,6 +122,7 @@ app.post('/api/youtube/info', (req, res) => {
       const duration = Number(data.duration || 0);
       const isShort = /\/shorts\//i.test(url) || (duration > 0 && duration <= 60 && data.height > data.width);
 
+      // تقدير تقريبي للأرباح بناءً على نطاقات RPM شائعة
       const rpmMin = isShort ? 0.03 : 0.8;
       const rpmMax = isShort ? 0.12 : 4.0;
       const estimatedEarnings = {
@@ -134,7 +177,6 @@ app.post('/api/youtube/info', (req, res) => {
   });
 });
 
-// تحميل الفيديو أو الصوت مباشرة
 app.get('/api/youtube/download', (req, res) => {
   const { url, type = 'video', quality = '720' } = req.query;
   if (!url || !isValidYouTubeUrl(url)) {
@@ -149,8 +191,16 @@ app.get('/api/youtube/download', (req, res) => {
   res.setHeader('Content-Type', isAudio ? 'audio/mpeg' : 'video/mp4');
 
   const args = isAudio
-    ? ['-f', 'bestaudio/best', '-x', '--audio-format', 'mp3', '--no-playlist', '-o', '-', url]
+    ? [
+        ...getCookieArgs('youtube'),
+        '-f', 'bestaudio/best',
+        '-x', '--audio-format', 'mp3',
+        '--no-playlist',
+        '-o', '-',
+        url
+      ]
     : [
+        ...getCookieArgs('youtube'),
         '-f', `bestvideo[height<=${Number(quality) || 720}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${Number(quality) || 720}][ext=mp4]/best`,
         '--merge-output-format', 'mp4',
         '--no-playlist',
@@ -170,6 +220,129 @@ app.get('/api/youtube/download', (req, res) => {
   });
 });
 
+// =========================================================
+// 2. Instagram Endpoints (Reels / Videos / Posts)
+// =========================================================
+
+app.post('/api/instagram/info', (req, res) => {
+  const { url } = req.body || {};
+  if (!url || !isValidInstagramUrl(url)) {
+    return res.status(400).json({ error: 'Invalid Instagram URL' });
+  }
+
+  const proc = spawn('yt-dlp', [
+    ...getCookieArgs('instagram'),
+    '--dump-single-json',
+    '--no-warnings',
+    '--skip-download',
+    '--socket-timeout', '15',
+    '--retries', '1',
+    url
+  ]);
+
+  let stdout = '';
+  let stderr = '';
+  proc.stdout.on('data', chunk => { stdout += chunk.toString(); });
+  proc.stderr.on('data', chunk => { stderr += chunk.toString(); });
+
+  proc.on('error', (err) => {
+    console.error('yt-dlp instagram spawn error:', err);
+    res.status(500).json({ error: 'yt-dlp not available on server', details: err.message });
+  });
+
+  proc.on('close', code => {
+    if (code !== 0) {
+      const cleanErr = stderr.trim().split('\n').slice(-2).join(' | ');
+      console.error('yt-dlp instagram failed:', cleanErr);
+      return res.status(400).json({
+        error: 'Failed to fetch Instagram info',
+        details: cleanErr || `Exit code ${code}`
+      });
+    }
+    try {
+      const data = JSON.parse(stdout);
+      const isReel = /\/reel(s)?\//i.test(url);
+
+      // إذا كان البوست عبارة عن أكثر من فيديو/صورة (Carousel)
+      const entries = Array.isArray(data.entries) && data.entries.length ? data.entries : [data];
+      const primary = entries[0] || data;
+
+      const items = entries.map((item, idx) => ({
+        index: idx,
+        id: item.id || `item-${idx}`,
+        title: item.title || data.title || `Instagram Media #${idx + 1}`,
+        thumbnail: item.thumbnail || data.thumbnail || '',
+        duration: Number(item.duration || 0),
+        width: item.width || null,
+        height: item.height || null,
+        url: item.webpage_url || item.url || url
+      }));
+
+      res.json({
+        id: data.id || primary.id,
+        title: data.title || primary.title || 'Instagram Post',
+        caption: data.description || primary.description || '',
+        username: data.uploader_id || data.uploader || data.channel || 'instagram',
+        author: data.uploader || data.channel || 'Instagram',
+        uploadDate: data.upload_date || primary.upload_date || null,
+        duration: Number(primary.duration || 0),
+        isReel,
+        isCarousel: entries.length > 1,
+        stats: {
+          views: Number(primary.view_count || data.view_count || 0),
+          likes: Number(primary.like_count || data.like_count || 0),
+          comments: Number(primary.comment_count || data.comment_count || 0)
+        },
+        thumbnail: primary.thumbnail || data.thumbnail || '',
+        items
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to parse Instagram metadata' });
+    }
+  });
+});
+
+app.get('/api/instagram/download', (req, res) => {
+  const { url, type = 'video' } = req.query;
+  if (!url || !isValidInstagramUrl(url)) {
+    return res.status(400).send('Invalid Instagram URL');
+  }
+
+  const isAudio = type === 'audio';
+  const ext = isAudio ? 'mp3' : 'mp4';
+  const filename = `veloqra-ig-${Date.now()}.${ext}`;
+
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.setHeader('Content-Type', isAudio ? 'audio/mpeg' : 'video/mp4');
+
+  const args = isAudio
+    ? [
+        ...getCookieArgs('instagram'),
+        '-f', 'bestaudio/best',
+        '-x', '--audio-format', 'mp3',
+        '-o', '-',
+        url
+      ]
+    : [
+        ...getCookieArgs('instagram'),
+        '-f', 'best[ext=mp4]/best',
+        '--merge-output-format', 'mp4',
+        '-o', '-',
+        url
+      ];
+
+  const proc = spawn('yt-dlp', args);
+  proc.stdout.pipe(res);
+
+  req.on('close', () => {
+    if (!proc.killed) proc.kill('SIGKILL');
+  });
+
+  proc.on('error', () => {
+    if (!res.headersSent) res.status(500).send('yt-dlp not found');
+  });
+});
+
 app.listen(PORT, () => {
-  console.log(`Veloqra YouTube API running on port ${PORT}`);
+  console.log(`Veloqra Media API running on port ${PORT}`);
 });
