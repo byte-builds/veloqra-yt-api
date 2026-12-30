@@ -45,6 +45,10 @@ app.post('/api/youtube/info', (req, res) => {
     '--dump-single-json',
     '--no-warnings',
     '--no-playlist',
+    '--skip-download',
+    '--socket-timeout', '12',
+    '--retries', '1',
+    '--extractor-args', 'youtube:player_client=android,ios,web',
     url
   ]);
 
@@ -53,13 +57,19 @@ app.post('/api/youtube/info', (req, res) => {
   proc.stdout.on('data', chunk => { stdout += chunk.toString(); });
   proc.stderr.on('data', chunk => { stderr += chunk.toString(); });
 
-  proc.on('error', () => {
-    res.status(500).json({ error: 'yt-dlp not available on server' });
+  proc.on('error', (err) => {
+    console.error('yt-dlp spawn error:', err);
+    res.status(500).json({ error: 'yt-dlp not available on server', details: err.message });
   });
 
   proc.on('close', code => {
     if (code !== 0) {
-      return res.status(400).json({ error: 'Failed to fetch video info' });
+      const cleanErr = stderr.trim().split('\n').slice(-2).join(' | ');
+      console.error('yt-dlp failed:', cleanErr);
+      return res.status(400).json({
+        error: 'Failed to fetch video info',
+        details: cleanErr || `Exit code ${code}`
+      });
     }
     try {
       const data = JSON.parse(stdout);
@@ -70,7 +80,6 @@ app.post('/api/youtube/info', (req, res) => {
       const duration = Number(data.duration || 0);
       const isShort = /\/shorts\//i.test(url) || (duration > 0 && duration <= 60 && data.height > data.width);
 
-      // تقدير تقريبي للأرباح (بناءً على RPM شائع: الشورتات أقل بكثير من الفيديو العادي)
       const rpmMin = isShort ? 0.03 : 0.8;
       const rpmMax = isShort ? 0.12 : 4.0;
       const estimatedEarnings = {
@@ -80,7 +89,6 @@ app.post('/api/youtube/info', (req, res) => {
         note: 'Illustrative estimate only (actual YouTube RPM varies by country & niche)'
       };
 
-      // الجودات المتاحة
       const availableHeights = [...new Set(
         (data.formats || [])
           .filter(f => f.vcodec && f.vcodec !== 'none' && f.height)
@@ -91,7 +99,6 @@ app.post('/api/youtube/info', (req, res) => {
         availableHeights.some(ah => ah >= h - 40 && ah <= h + 40)
       );
 
-      // جميع مقاسات الصورة المصغرة
       const thumbnails = [
         { label: 'Max Res (1280×720)', url: `https://i.ytimg.com/vi/${id}/maxresdefault.jpg` },
         { label: 'SD (640×480)', url: `https://i.ytimg.com/vi/${id}/sddefault.jpg` },
