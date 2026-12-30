@@ -97,9 +97,9 @@ app.post('/api/youtube/info', (req, res) => {
     '--no-warnings',
     '--no-playlist',
     '--skip-download',
-    '--socket-timeout', '12',
-    '--retries', '1',
-    '--extractor-args', 'youtube:player_client=android,ios,web',
+    '--ignore-no-formats-error',
+    '--socket-timeout', '15',
+    '--retries', '2',
     url
   ]);
 
@@ -210,7 +210,7 @@ app.get('/api/youtube/download', (req, res) => {
       ]
     : [
         ...getCookieArgs('youtube'),
-        '-f', `bestvideo[height<=${Number(quality) || 720}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${Number(quality) || 720}][ext=mp4]/best`,
+        '-f', `bestvideo[height<=${Number(quality) || 720}]+bestaudio/best[height<=${Number(quality) || 720}]/best`,
         '--merge-output-format', 'mp4',
         '--no-playlist',
         '-o', '-',
