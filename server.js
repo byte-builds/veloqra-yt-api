@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
 const fs = require('fs');
+const path = require('path');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -28,7 +29,6 @@ function getCookieArgs(platform) {
   }
 }
 
-// السماح لموقعك على Vercel بالوصول للسيرفر
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map(s => s.trim())
@@ -44,7 +44,6 @@ app.use(cors({
 }));
 app.use(express.json());
 
-// مسار فحص الحالة (لـ UptimeRobot + التأكد من قراءة الكوكيز)
 app.get('/health', (req, res) => {
   res.json({
     ok: true,
@@ -79,6 +78,11 @@ function isValidInstagramUrl(url) {
   } catch {
     return false;
   }
+}
+
+function safeUnlink(filePath) {
+  if (!filePath) return;
+  fs.unlink(filePath, () => {});
 }
 
 // =========================================================
@@ -131,7 +135,6 @@ app.post('/api/youtube/info', (req, res) => {
       const duration = Number(data.duration || 0);
       const isShort = /\/shorts\//i.test(url) || (duration > 0 && duration <= 60 && data.height > data.width);
 
-      // تقدير تقريبي للأرباح بناءً على نطاقات RPM شائعة
       const rpmMin = isShort ? 0.03 : 0.8;
       const rpmMax = isShort ? 0.12 : 4.0;
       const estimatedEarnings = {
@@ -193,11 +196,58 @@ app.get('/api/youtube/download', (req, res) => {
   }
 
   const isAudio = type === 'audio';
+  const q = Number(quality) || 720;
   const ext = isAudio ? 'mp3' : 'mp4';
   const filename = `veloqra-yt-${Date.now()}.${ext}`;
 
-  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-  res.setHeader('Content-Type', isAudio ? 'audio/mpeg' : 'video/mp4');
+  // بث مباشر وسريع للجودات الجاهزة (360p / 480p / 720p) بدون دمج ffmpeg
+  if (!isAudio && q <= 720) {
+    const args = [
+      ...getCookieArgs('youtube'),
+      '-f', `best[height<=${q}][ext=mp4]/best[height<=${q}]/best[ext=mp4]/best`,
+      '--no-playlist',
+      '--no-warnings',
+      '-o', '-',
+      url
+    ];
+
+    const proc = spawn('yt-dlp', args);
+    let stderr = '';
+    let headersSent = false;
+
+    proc.stdout.once('data', (firstChunk) => {
+      headersSent = true;
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.write(firstChunk);
+      proc.stdout.pipe(res);
+    });
+
+    proc.stderr.on('data', chunk => { stderr += chunk.toString(); });
+
+    proc.on('close', code => {
+      if (!headersSent && !res.headersSent) {
+        const cleanErr = stderr.trim().split('\n').slice(-2).join(' | ');
+        console.error('yt-dlp direct download failed:', cleanErr);
+        return res.status(400).json({ error: 'Download failed', details: cleanErr || `Exit code ${code}` });
+      }
+      if (!res.writableEnded) res.end();
+    });
+
+    req.on('close', () => {
+      if (!proc.killed) proc.kill('SIGKILL');
+    });
+
+    proc.on('error', (err) => {
+      if (!res.headersSent) res.status(500).json({ error: 'yt-dlp not found', details: err.message });
+    });
+    return;
+  }
+
+  // للجودات العالية (1080p+) أو MP3: نحفظ مؤقتاً بـ /tmp ثم نرسل الملف ونحذفه
+  const tmpBase = path.join('/tmp', `yt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+  const outTemplate = `${tmpBase}.%(ext)s`;
+  const finalFile = `${tmpBase}.${ext}`;
 
   const args = isAudio
     ? [
@@ -205,27 +255,53 @@ app.get('/api/youtube/download', (req, res) => {
         '-f', 'bestaudio/best',
         '-x', '--audio-format', 'mp3',
         '--no-playlist',
-        '-o', '-',
+        '--no-warnings',
+        '-o', outTemplate,
         url
       ]
     : [
         ...getCookieArgs('youtube'),
-        '-f', `bestvideo[height<=${Number(quality) || 720}]+bestaudio/best[height<=${Number(quality) || 720}]/best`,
+        '-f', `bestvideo[height<=${q}]+bestaudio/best[height<=${q}]/best`,
         '--merge-output-format', 'mp4',
         '--no-playlist',
-        '-o', '-',
+        '--no-warnings',
+        '-o', outTemplate,
         url
       ];
 
   const proc = spawn('yt-dlp', args);
-  proc.stdout.pipe(res);
+  let stderr = '';
+  proc.stderr.on('data', chunk => { stderr += chunk.toString(); });
 
   req.on('close', () => {
-    if (!proc.killed) proc.kill('SIGKILL');
+    if (!proc.killed && !res.writableEnded) proc.kill('SIGKILL');
   });
 
-  proc.on('error', () => {
-    if (!res.headersSent) res.status(500).send('yt-dlp not found');
+  proc.on('error', (err) => {
+    safeUnlink(finalFile);
+    if (!res.headersSent) res.status(500).json({ error: 'yt-dlp not found', details: err.message });
+  });
+
+  proc.on('close', code => {
+    if (code !== 0 || !fs.existsSync(finalFile)) {
+      safeUnlink(finalFile);
+      const cleanErr = stderr.trim().split('\n').slice(-2).join(' | ');
+      console.error('yt-dlp merge download failed:', cleanErr);
+      if (!res.headersSent) {
+        return res.status(400).json({ error: 'Download failed', details: cleanErr || `Exit code ${code}` });
+      }
+      return;
+    }
+
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Type', isAudio ? 'audio/mpeg' : 'video/mp4');
+    const stream = fs.createReadStream(finalFile);
+    stream.pipe(res);
+    stream.on('close', () => safeUnlink(finalFile));
+    stream.on('error', () => {
+      safeUnlink(finalFile);
+      if (!res.writableEnded) res.end();
+    });
   });
 });
 
@@ -334,7 +410,6 @@ app.get('/api/instagram/download', (req, res) => {
     : [
         ...getCookieArgs('instagram'),
         '-f', 'best[ext=mp4]/best',
-        '--merge-output-format', 'mp4',
         '-o', '-',
         url
       ];
